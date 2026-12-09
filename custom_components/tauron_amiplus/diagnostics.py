@@ -1,11 +1,69 @@
+import datetime
+import json
+import logging
 from typing import Any
 
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers import entity_registry as er
 
-from .const import (CONF_KIND, CONF_NOTIFY_DEVICE, CONF_SCAN_INTERVAL, CONF_SHOW_12_MONTHS, CONF_SHOW_BALANCED,
-                    CONF_SHOW_BALANCED_YEAR, CONF_SHOW_CONFIGURABLE, CONF_SHOW_CONFIGURABLE_DATE, CONF_SHOW_GENERATION,
-                    CONF_STORE_STATISTICS, CONF_TARIFF, KIND_OUTAGE)
+from .const import (CONF_ENERGY_STORAGE_RESET_DATE, CONF_KIND, CONF_NOTIFY_DEVICE, CONF_SCAN_INTERVAL,
+                    CONF_SETTLEMENT_FACTOR, CONF_SHOW_12_MONTHS, CONF_SHOW_BALANCED, CONF_SHOW_BALANCED_YEAR,
+                    CONF_SHOW_CONFIGURABLE, CONF_SHOW_CONFIGURABLE_DATE, CONF_SHOW_GENERATION, CONF_STORE_STATISTICS,
+                    CONF_TARIFF, DEFAULT_SETTLEMENT_FACTOR, DOMAIN, KIND_OUTAGE)
+from .energy_storage import calculate_monthly_window
+from .history_import import async_get_statistics_readings, statistic_id
 from .typing_helpers import TauronAmiplusConfigEntry
+
+_LOGGER = logging.getLogger(__name__)
+HISTORY_DAYS = 800
+
+
+def mask_meter_id(meter_id: str | None) -> str | None:
+    if not meter_id:
+        return None
+    meter_id = str(meter_id)
+    return "***" + meter_id[-3:] if len(meter_id) > 3 else "***"
+
+
+def redact(value: Any, meter_id: str | None, *secrets: str | None) -> Any:
+    """Round-trip through JSON replacing the meter id and other secrets in every string."""
+    text = json.dumps(value, default=str)
+    replacements = [(meter_id, mask_meter_id(meter_id))] + [(secret, "***") for secret in secrets]
+    for secret, replacement in replacements:
+        if secret:
+            text = text.replace(json.dumps(str(secret))[1:-1], replacement)
+    return json.loads(text)
+
+
+def monthly_sums(readings: list[dict[str, Any]]) -> dict[str, float]:
+    sums: dict[str, float] = {}
+    for reading in readings:
+        period = str(reading.get("Date", ""))[:7]
+        try:
+            value = float(reading.get("EC"))
+        except (TypeError, ValueError):
+            continue
+        if len(period) == 7:
+            sums[period] = round(sums.get(period, 0.0) + value, 3)
+    return dict(sorted(sums.items()))
+
+
+def build_storage_diagnostics(generation: list[dict[str, Any]], consumption: list[dict[str, Any]],
+                              today: datetime.date, factor: float,
+                              reset_date: datetime.date | None) -> dict[str, Any]:
+    """Monthly sums plus the storage calculation exactly as the sensor performs it."""
+    result: dict[str, Any] = {
+        "monthly_generation_kwh": monthly_sums(generation),
+        "monthly_consumption_kwh": monthly_sums(consumption),
+    }
+    for name, window_start in (("configured_window", reset_date), ("rolling_12_months", None)):
+        try:
+            state, value, accuracy = calculate_monthly_window(generation, consumption, today,
+                                                              settlement_factor=factor, window_start=window_start)
+            result[name] = {"storage_kwh": value, "accuracy": accuracy, **state}
+        except Exception as err:  # diagnostics must never fail
+            result[name] = {"error": str(err)}
+    return result
 
 
 async def async_get_config_entry_diagnostics(hass: HomeAssistant, entry: TauronAmiplusConfigEntry) -> dict[str, Any]:
@@ -21,59 +79,45 @@ async def get_config_entry_diagnostics(hass: HomeAssistant, entry: TauronAmiplus
             "outages_announced": len(entry.runtime_data.data["outages"]),
         }
 
-    tariff = entry.data[CONF_TARIFF]
-    show_generation_sensors = entry.options.get(CONF_SHOW_GENERATION, False)
-    show_12_months = entry.options.get(CONF_SHOW_12_MONTHS, False)
-    show_balanced = entry.options.get(CONF_SHOW_BALANCED, False)
-    show_balanced_year = entry.options.get(CONF_SHOW_BALANCED_YEAR, False)
-    show_configurable = entry.options.get(CONF_SHOW_CONFIGURABLE, False)
-    show_configurable_date = entry.options.get(CONF_SHOW_CONFIGURABLE_DATE, False)
-    store_statistics = entry.options.get(CONF_STORE_STATISTICS, False)
+    coordinator = entry.runtime_data.coordinator
+    meter_id = coordinator.meter_id
+    today = datetime.date.today()
 
-    connector = entry.runtime_data.coordinator.connector
-    raw_data = await connector.get_raw_data()
+    try:
+        end = datetime.datetime.now(datetime.timezone.utc)
+        start = end - datetime.timedelta(days=HISTORY_DAYS)
+        generation = await async_get_statistics_readings(hass, statistic_id(meter_id, "netto_oze"), start, end)
+        consumption = await async_get_statistics_readings(hass, statistic_id(meter_id, "netto"), start, end)
+        storage = build_storage_diagnostics(generation, consumption, today, coordinator.settlement_factor,
+                                            coordinator.energy_storage_reset_date)
+        storage["recorder_hours"] = {"generation": len(generation), "consumption": len(consumption)}
+    except Exception as err:
+        _LOGGER.debug("Diagnostics: failed to read the Recorder", exc_info=True)
+        storage = {"error": str(err)}
 
-    return {
-        "tariff": tariff,
-        "show_generation_sensors": show_generation_sensors,
-        "show_12_months": show_12_months,
-        "show_balanced": show_balanced,
-        "show_balanced_year": show_balanced_year,
-        "show_configurable": show_configurable,
-        "show_configurable_date": show_configurable_date,
-        "store_statistics": store_statistics,
-        "raw_data_tariff": raw_data.tariff,
-        "raw_data_consumption": {
-            "json_reading": raw_data.consumption.json_reading,
-            "json_daily": raw_data.consumption.json_daily,
-            "daily_date": raw_data.consumption.daily_date,
-            "json_monthly": raw_data.consumption.json_monthly,
-            "json_yearly": raw_data.consumption.json_yearly,
-            "json_month_hourly": raw_data.consumption.json_month_hourly,
-            "json_last_30_days_hourly": raw_data.consumption.json_last_30_days_hourly,
+    sensor_state = None
+    entity_id = er.async_get(hass).async_get_entity_id("sensor", DOMAIN, f"tauron_{meter_id}_domowy_magazyn_energii")
+    if entity_id and (state := hass.states.get(entity_id)):
+        sensor_state = {"state": state.state, "attributes": dict(state.attributes)}
+
+    result = {
+        "meter_id": mask_meter_id(meter_id),
+        "tariff": entry.data.get(CONF_TARIFF),
+        "detected_tariff": getattr(coordinator.data, "tariff", None),
+        "options": {
+            CONF_SHOW_GENERATION: entry.options.get(CONF_SHOW_GENERATION, False),
+            CONF_SHOW_12_MONTHS: entry.options.get(CONF_SHOW_12_MONTHS, False),
+            CONF_SHOW_BALANCED: entry.options.get(CONF_SHOW_BALANCED, False),
+            CONF_SHOW_BALANCED_YEAR: entry.options.get(CONF_SHOW_BALANCED_YEAR, False),
+            CONF_SHOW_CONFIGURABLE: entry.options.get(CONF_SHOW_CONFIGURABLE, False),
+            CONF_SHOW_CONFIGURABLE_DATE: str(entry.options.get(CONF_SHOW_CONFIGURABLE_DATE) or ""),
+            CONF_STORE_STATISTICS: entry.options.get(CONF_STORE_STATISTICS, False),
+            CONF_SETTLEMENT_FACTOR: entry.options.get(CONF_SETTLEMENT_FACTOR, DEFAULT_SETTLEMENT_FACTOR),
+            CONF_ENERGY_STORAGE_RESET_DATE: str(entry.options.get(CONF_ENERGY_STORAGE_RESET_DATE) or ""),
         },
-        "hourly_series_counts": {
-            measurement_type: len(raw_data.consumption.hourly_series.get(measurement_type, []))
-            for measurement_type in raw_data.consumption.hourly_series
-        } if raw_data.consumption else {},
-        "hourly_diagnostics": {
-            day: {
-                "invalid_readings": diagnostics.invalid_readings,
-                "missing_hours": diagnostics.missing_hours,
-                "duplicate_hours": diagnostics.duplicate_hours,
-                "values_mismatches": diagnostics.values_mismatches,
-                "status_counts": diagnostics.status_counts,
-                "sum_mismatch": str(diagnostics.sum_mismatch),
-            }
-            for day, diagnostics in raw_data.consumption.hourly_diagnostics.items()
-        } if raw_data.consumption else {},
-        "raw_data_generation": {
-            "json_reading": raw_data.generation.json_reading,
-            "json_daily": raw_data.generation.json_daily,
-            "daily_date": raw_data.generation.daily_date,
-            "json_monthly": raw_data.generation.json_monthly,
-            "json_yearly": raw_data.generation.json_yearly,
-            "json_month_hourly": raw_data.generation.json_month_hourly,
-            "json_last_30_days_hourly": raw_data.generation.json_last_30_days_hourly,
-        }
+        "last_update_success": coordinator.last_update_success,
+        "update_interval": str(coordinator.update_interval),
+        "energy_storage_sensor": sensor_state,
+        "energy_storage": storage,
     }
+    return redact(result, meter_id, getattr(coordinator, "meter_name", None))
